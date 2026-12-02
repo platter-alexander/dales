@@ -63,6 +63,11 @@ module modcanopy
   real    :: leaf_eps      = 0.98      !< Emissivity of leaves in the LW
   logical :: ldew_can      = .false.   !< allow dew (condensation onto the leaf surfaces, both sides, through the
                                        !< leaf boundary layer only); .false. = no dew (original behaviour)
+  logical :: lwetleaf_can  = .false.   !< leaf water store (needs ldew_can): dew is stored on the leaves and re-evaporates;
+                                       !< wet fraction cliq = wleaf/wmax_can evaporates through the leaf boundary layer only,
+                                       !< the dry fraction (1-cliq) transpires (same formulation as Wl/cliq of the land surface)
+  real    :: wmax_can      = 0.2       !< capacity of the leaf water store [kg m-2 leaf] (0.2 = 0.2 mm, as Wmax of the land surface)
+  real    :: wleaf_init    = 0.        !< initial water on the leaves [kg m-2 leaf]
   real    :: transpiretype = 1.0       !< type of transpirer(1=hypostomatous, 2=amphistomatous,
                                        !< 1.25=hypostomatous with some transpiration through cuticle)
   real     :: lwidth       = 0.02      !< !leaf width/shoot diameter [m]
@@ -143,6 +148,12 @@ module modcanopy
   real, allocatable :: nci_leafsun  (:,:,:), nci_leafshad  (:,:,:) !< ci_func evaluations per leaf energy balance solve (Farquhar)
   real, allocatable :: ntl_leafsun  (:,:,:), ntl_leafshad  (:,:,:) !< leaf temperature iterations (num_iterations+1 = not converged)
   real :: last_cica, last_gsw, last_ntl                            !< set by leafeb_ags for the most recent leaf
+  ! leaf water store (lwetleaf_can)
+  real, allocatable :: wleaf     (:,:,:) !< water on the leaves per canopy level [kg m-2 leaf]
+  real, allocatable :: wleafm    (:,:,:) !< wleaf at the start of the RK3 time step [kg m-2 leaf]
+  real, allocatable :: cliq_can  (:,:,:) !< wet leaf fraction per canopy level [-]
+  real, allocatable :: drip_can  (:,:)   !< cumulative water above capacity removed from the store (drip) [kg m-2 ground]
+  real, allocatable :: wclip_can (:,:)   !< cumulative water added to keep the store >= 0 (should stay ~0) [kg m-2 ground]
 
   real, allocatable :: tskin_can       (:,:) !< tskin at canopy top
   real, allocatable :: albdir_can      (:,:,:) !< effective direct SW albedo by canopy
@@ -178,7 +189,8 @@ contains
                         wth_alph, wqt_alph, wsv_alph, &
                         lcanopyeb,lwidth,llength,transpiretype,leaf_eps,lclump,&
                         lrelaxgc_can,kgc_can,lrelaxci_can,kci_can,sw_canrad_meth,lcanradbands,&
-                        ileafphys,lags_tleaf,kgc_open_can,kgc_close_can,ldew_can
+                        ileafphys,lags_tleaf,kgc_open_can,kgc_close_can,ldew_can, &
+                        lwetleaf_can,wmax_can,wleaf_init
 
 
     if(myid==0) then
@@ -203,6 +215,12 @@ contains
       endif
       if (kgc_open_can  < 0.) kgc_open_can  = kgc_can
       if (kgc_close_can < 0.) kgc_close_can = kgc_can
+      if (lwetleaf_can .and. .not. ldew_can) then
+        stop 'ERROR: lwetleaf_can (leaf water store) needs ldew_can = .true. in NAMCANOPY'
+      endif
+      if (lwetleaf_can .and. wmax_can <= 0.) then
+        stop 'ERROR: wmax_can in NAMCANOPY must be > 0'
+      endif
     endif
 
     if(lsplitleaf .and. lcanopyeb) then
@@ -303,6 +321,9 @@ contains
     call MPI_BCAST(transpiretype,   1, my_real     , 0, comm3d, mpierr)
     call MPI_BCAST(leaf_eps     ,   1, my_real     , 0, comm3d, mpierr)
     call MPI_BCAST(ldew_can     ,   1, mpi_logical , 0, comm3d, mpierr)
+    call MPI_BCAST(lwetleaf_can ,   1, mpi_logical , 0, comm3d, mpierr)
+    call MPI_BCAST(wmax_can     ,   1, my_real     , 0, comm3d, mpierr)
+    call MPI_BCAST(wleaf_init   ,   1, my_real     , 0, comm3d, mpierr)
     call MPI_BCAST(lclump       ,   1, my_real     , 0, comm3d, mpierr)
     call MPI_BCAST(lrelaxgc_can ,   1, mpi_logical , 0, comm3d, mpierr)
     call MPI_BCAST(kgc_can      ,   1, my_real     , 0, comm3d, mpierr)
@@ -507,6 +528,19 @@ contains
     nci_leafsun  = 0. ; nci_leafshad  = 0.
     ntl_leafsun  = 0. ; ntl_leafshad  = 0.
 
+    ! leaf water store (allocated always, zero and unused unless lwetleaf_can)
+    allocate(wleaf    (2-ih:i1+ih,2-jh:j1+jh,ncanopy))
+    allocate(wleafm   (2-ih:i1+ih,2-jh:j1+jh,ncanopy))
+    allocate(cliq_can (2-ih:i1+ih,2-jh:j1+jh,ncanopy))
+    allocate(drip_can (2-ih:i1+ih,2-jh:j1+jh))
+    allocate(wclip_can(2-ih:i1+ih,2-jh:j1+jh))
+    wleaf = 0. ; wleafm = 0. ; cliq_can = 0. ; drip_can = 0. ; wclip_can = 0.
+    if (lwetleaf_can) then
+      wleaf  = min(max(wleaf_init, 0.), wmax_can)
+      wleafm = wleaf
+      cliq_can = wleaf / wmax_can
+    endif
+
     do k=1,ncanopy
        PA(k) = padh(k) * dzh(k)!  Plant Area at full levels[m2!PA2
     enddo
@@ -539,6 +573,7 @@ contains
     write (ifoutput) ci_leafsun, ci_leafshad, ci_leafsun_old, ci_leafshad_old
     write (ifoutput) gcc_leafsun, gcc_leafshad, gcc_leafsun_old, gcc_leafshad_old
     write (ifoutput) gccan_old_set, cican_old_set, tleaf_old_set
+    if (lwetleaf_can) write (ifoutput) wleaf, drip_can, wclip_can   ! only with the leaf water store
     close (ifoutput)
   end subroutine writecanopyrestart
 
@@ -560,6 +595,15 @@ contains
     read (ifinput) ci_leafsun, ci_leafshad, ci_leafsun_old, ci_leafshad_old
     read (ifinput) gcc_leafsun, gcc_leafshad, gcc_leafsun_old, gcc_leafshad_old
     read (ifinput) gccan_old_set, cican_old_set, tleaf_old_set
+    if (lwetleaf_can) then
+      read (ifinput, iostat=ierr) wleaf, drip_can, wclip_can
+      if (ierr /= 0) then   ! restart file written without the leaf water store
+        print *, 'Canopy restart file ', trim(name), ' has no leaf water store: start from wleaf_init'
+        wleaf = min(max(wleaf_init, 0.), wmax_can) ; drip_can = 0. ; wclip_can = 0.
+      endif
+      wleafm   = wleaf
+      cliq_can = wleaf / wmax_can
+    endif
     close (ifinput)
   end subroutine readcanopyrestart
 
@@ -615,9 +659,28 @@ contains
 
   subroutine exitcanopy
     use modfarquhar, only : exitfarquhar
+    use modglobal,   only : i1, j1, ijtot, dzf
+    use modmpi,      only : myid, comm3d, mpierr, my_real, mpi_sum
     implicit none
+    real :: loc(3), tot(3)
+    integer :: k
 
     if (.not. (lcanopy)) return
+
+    if (lcanopyeb .and. lwetleaf_can) then   ! domain means of the leaf water store budget terms [kg m-2 ground]
+      loc(1) = sum(drip_can(2:i1,2:j1))
+      loc(2) = sum(wclip_can(2:i1,2:j1))
+      loc(3) = 0.
+      do k = 1, ncanopy
+        loc(3) = loc(3) + sum(wleaf(2:i1,2:j1,k)) * padf(k) * dzf(k)
+      end do
+      call MPI_ALLREDUCE(loc, tot, 3, my_real, mpi_sum, comm3d, mpierr)
+      if (myid == 0) write(6,'(A,3ES12.4)') ' Leaf water store, domain mean [kg m-2 ground]: drip, clip, final store = ', &
+                                          tot/ijtot
+      deallocate(wleaf, wleafm, cliq_can, drip_can, wclip_can)
+    else if (lcanopyeb) then
+      deallocate(wleaf, wleafm, cliq_can, drip_can, wclip_can)
+    endif
 
     call exitfarquhar
 
@@ -728,6 +791,8 @@ contains
     real    :: SWdirTOC,SWdifTOC,lwdTOC
     real    :: kdrbl,sinbeta, exner
     real    :: vc25   ! Vcmax25 of the current canopy level (Farquhar)
+    real    :: ewet_sun, ewet_shad   ! water exchange of the leaf water store [kg m-2 leaf s-1] (> 0 evaporation)
+    real    :: wexcess               ! leaf water above capacity / below zero [kg m-2 leaf]
     logical :: update_canrad = .false.
 
    !                                                                  !
@@ -825,6 +890,11 @@ contains
     !######### STEP 2 - Leaf energy balance per level for sunlit and shaded leaves ####################
     !                                                                                                !
     windsp(:) = sqrt(u0(i,j,1:ncanopy)**2+v0(i,j,1:ncanopy)**2)
+    ! leaf water store: state at the start of the RK3 step and current wet fraction (as Wlm/Wl, cliq of the surface)
+    if (lwetleaf_can) then
+      if (rk3step == 1) wleafm(i,j,:) = wleaf(i,j,:)
+      cliq_can(i,j,:) = min(max(wleaf(i,j,:) / wmax_can, 0.), 1.)
+    endif
     do k_can =1,ncanopy
       if (ileafphys == ileafphys_farquhar) then
         vc25 = vcmax25_can(k_can)
@@ -835,9 +905,10 @@ contains
       call leafeb_ags(absSWleaf_shad(i,j,k_can), absPARleaf_shad(i,j,k_can), LWin_leafshad(i,j,k_can), leaf_eps, transpiretype, lwidth, llength, & ! in
                       tmp0(i,j,k_can), humidairpa(k_can),qt0(i,j,k_can)-ql0(i,j,k_can), windsp(k_can), presf(k_can), & ! in (vapour)
                       rhof(k_can), svm(i,j,k_can,indCO2), phitot(i,j),                                      & ! in
-                      gcc_leafshad_old(i,j,k_can),ci_leafshad_old(i,j,k_can),rk3coef,vc25,                       & ! in
+                      gcc_leafshad_old(i,j,k_can),ci_leafshad_old(i,j,k_can),rk3coef,vc25,cliq_can(i,j,k_can),   & ! in
                       t_leafshad(i,j,k_can), gcc_leafshad(i,j,k_can), rb_leafshad(i,j,k_can),ci_leafshad(i,j,k_can),& ! out
-                      sh_leafshad(i,j,k_can), le_leafshad(i,j,k_can), LWout_leafshad(i,j,k_can),An_leafshad(i,j,k_can))       ! out
+                      sh_leafshad(i,j,k_can), le_leafshad(i,j,k_can), LWout_leafshad(i,j,k_can),An_leafshad(i,j,k_can), & ! out
+                      ewet_shad)                                                                               ! out
       call store_leafdiag(cica_leafshad(i,j,k_can), gsw_leafshad(i,j,k_can), lim_leafshad(i,j,k_can), &
                           nci_leafshad(i,j,k_can), ntl_leafshad(i,j,k_can))
 
@@ -864,9 +935,10 @@ contains
         call leafeb_ags(absSWleaf_allsun(i,j,k_can), absPARleaf_allsun(i,j,k_can),LWin_leafsun(i,j,k_can), leaf_eps, transpiretype, lwidth, llength, & ! in
                         tmp0(i,j,k_can), humidairpa(k_can),qt0(i,j,k_can)-ql0(i,j,k_can), windsp(k_can), presf(k_can), & ! in (vapour)
                         rhof(k_can), svm(i,j,k_can,indCO2), phitot(i,j),                                       & ! in
-                        gcc_leafsun_old(i,j,k_can),ci_leafsun_old(i,j,k_can),rk3coef,vc25,                          & ! in
+                        gcc_leafsun_old(i,j,k_can),ci_leafsun_old(i,j,k_can),rk3coef,vc25,cliq_can(i,j,k_can),      & ! in
                         t_leafsun(i,j,k_can), gcc_leafsun(i,j,k_can), rb_leafsun(i,j,k_can),ci_leafsun(i,j,k_can),     & ! out
-                        sh_leafsun(i,j,k_can), le_leafsun(i,j,k_can), LWout_leafsun(i,j,k_can),An_leafsun(i,j,k_can))            ! out
+                        sh_leafsun(i,j,k_can), le_leafsun(i,j,k_can), LWout_leafsun(i,j,k_can),An_leafsun(i,j,k_can),  & ! out
+                        ewet_sun)                                                                                   ! out
         call store_leafdiag(cica_leafsun(i,j,k_can), gsw_leafsun(i,j,k_can), lim_leafsun(i,j,k_can), &
                             nci_leafsun(i,j,k_can), ntl_leafsun(i,j,k_can))
 
@@ -885,6 +957,20 @@ contains
           endif
         endif
       endif !l3leaves
+
+      ! leaf water store of this level: sunlit and shaded leaves share one store per unit leaf area
+      if (lwetleaf_can) then
+        wleaf(i,j,k_can) = wleafm(i,j,k_can) - rk3coef * (cfSL(k_can) * ewet_sun + (1. - cfSL(k_can)) * ewet_shad)
+        wexcess = max(wleaf(i,j,k_can) - wmax_can, 0.)              ! above capacity: drips off (removed, counted)
+        if (wexcess > 0.) then
+          wleaf(i,j,k_can) = wmax_can
+          if (rk3step == 3) drip_can(i,j) = drip_can(i,j) + wexcess * padf(k_can) * dzf(k_can)
+        endif
+        if (wleaf(i,j,k_can) < 0.) then                               ! should not happen (emptying time >> dt)
+          if (rk3step == 3) wclip_can(i,j) = wclip_can(i,j) - wleaf(i,j,k_can) * padf(k_can) * dzf(k_can)
+          wleaf(i,j,k_can) = 0.
+        endif
+      endif
 
     end do !k_can
 
@@ -1103,9 +1189,9 @@ contains
 subroutine leafeb_ags(i_s, i_p, i_r, eps, transpiretype, lwidth, llength,   & ! incoming
                           tairk, humairpa,qtair, ws, pres,             & ! in
                           rho, CO2air, phi_tot,gcc_old,ci_old,rk3coef, & ! in
-                          vcmax25,                                     & ! in
+                          vcmax25, cliq,                               & ! in
                           tleaf, gccleaf,rb,ci,                        & ! in/out
-                          sh, le, LWout, An )                            ! out
+                          sh, le, LWout, An, ewet )                      ! out
 ! ======================================================================
 ! Original subroutine from Ned Patton ~ adapted where needed
 ! ======================================================================
@@ -1151,7 +1237,8 @@ subroutine leafeb_ags(i_s, i_p, i_r, eps, transpiretype, lwidth, llength,   & ! 
                               gcc_old,          &      ! gc in previous timestep
                               ci_old,           &      ! ci in previous timestep
                               rk3coef,          &      ! runge-kutta timestep
-                              vcmax25                  ! Vcmax at 25 degC of this level [umol m-2 s-1] (Farquhar only)
+                              vcmax25,          &      ! Vcmax at 25 degC of this level [umol m-2 s-1] (Farquhar only)
+                              cliq                     ! wet leaf fraction (leaf water store) [-]
                               !dt,               &      ! time-step duration [s]
                               !psir,             &      ! root-zone soil water potential [m]
                               !xw2,              &      ! soil moist. parameter controling slope in Ball-Berry model
@@ -1174,7 +1261,9 @@ subroutine leafeb_ags(i_s, i_p, i_r, eps, transpiretype, lwidth, llength,   & ! 
        real, intent(out)   :: sh,               &      ! sensible heat flux [W m-2]
                               le,               &      ! latent heat flux [W m-2]
                               An,               &      ! net CO2 exchange [mg m-2 s-1]  ! XPB
-                              LWout                    ! LW from leaf at this temp [W m-2]
+                              LWout,            &      ! LW from leaf at this temp [W m-2]
+                              ewet                     ! water exchange of the leaf water store [kg m-2 leaf s-1]
+                                                       !   (> 0 evaporation of stored water, < 0 dew)
 
        ! ---- local variables
 
@@ -1261,7 +1350,7 @@ subroutine leafeb_ags(i_s, i_p, i_r, eps, transpiretype, lwidth, llength,   & ! 
                   fstr,Am,Rdark,alphac,co2abs,CO2comp,Ds,D0,fmin)       ! out
 
        sh      = leafh(tdelt,gb,rho)                                   ! sensible heat flux at this tleaf [W m-2]
-       le      = leafle(tleaf_l,humidairkgm3,gb,gccleaf,transpiretype)  ! latent heat flux at this tleaf  [W m-2]
+       le      = leafle(tleaf_l,humidairkgm3,gb,gccleaf,transpiretype,cliq)  ! latent heat flux at this tleaf  [W m-2]
        LWout   = leafLWout(tleaf_l, eps)                               ! outgoing long wave out at this tleaf [W m-2]
 
        rr_l = i_s + i_r - LWout - sh - le                              ! leaf energy balance at this tleaf [W m-2]
@@ -1282,7 +1371,7 @@ subroutine leafeb_ags(i_s, i_p, i_r, eps, transpiretype, lwidth, llength,   & ! 
                   fstr,Am,Rdark,alphac,co2abs,CO2comp,Ds,D0,fmin)       ! out
 
        sh      = leafh(tdelt,gb,rho)                                   ! sensible heat flux at this tleaf [W m-2]
-       le      = leafle(tleaf_r,humidairkgm3,gb,gccleaf,transpiretype)  ! latent heat flux at this tleaf  [W m-2]
+       le      = leafle(tleaf_r,humidairkgm3,gb,gccleaf,transpiretype,cliq)  ! latent heat flux at this tleaf  [W m-2]
        LWout   = leafLWout(tleaf_r, eps)                               ! outgoing long wave out at this tleaf [W m-2]
 
        rr_r = i_s + i_r - LWout - sh - le                              ! leaf energy balance at this tleaf [W m-2]
@@ -1332,7 +1421,7 @@ subroutine leafeb_ags(i_s, i_p, i_r, eps, transpiretype, lwidth, llength,   & ! 
                      fstr,Am,Rdark,alphac,co2abs,CO2comp,Ds,D0,fmin)       ! out
 
           sh      = leafh(tdelt,gb,rho)                               ! sensible heat flux at this t_g [W m-2]
-          le      = leafle(t_g,humidairkgm3,gb,gccleaf,transpiretype)  ! latent heat flux at this t_g  [W m-2]
+          le      = leafle(t_g,humidairkgm3,gb,gccleaf,transpiretype,cliq)  ! latent heat flux at this t_g  [W m-2]
           LWout   = leafLWout(t_g, eps)                               ! outgoing long wave out at this t_g [W m-2]
 
           f_g = i_s+ i_r - LWout - sh - le                           ! leaf energy balance at this t_g [W m-2]
@@ -1367,6 +1456,7 @@ subroutine leafeb_ags(i_s, i_p, i_r, eps, transpiretype, lwidth, llength,   & ! 
        endif
        tleaf = t_g    ! return final guess t_g as tleaf [K]
        rb    = 1./gb  ! boundary layer heat resistance [s m-1]
+       ewet  = leafwetflux(t_g, humidairkgm3, gb, cliq)   ! consistent with le at the final leaf temperature
 
        ! diagnostics (stored by canopyeb through store_leafdiag)
        last_ntl  = real(ii)                                    ! num_iterations+1 if not converged
@@ -1467,7 +1557,7 @@ real function leafh(tdelt,gb,rho)
 
    return
 end function leafh
-real function leafle(tleaf, ambvap, gb, gcc, transpiretype)
+real function leafle(tleaf, ambvap, gb, gcc, transpiretype, cliq)
 ! ======================================================================
 ! subroutine from Ned Patton ~ adapted where obvious
 ! ======================================================================
@@ -1481,8 +1571,9 @@ real function leafle(tleaf, ambvap, gb, gcc, transpiretype)
                        ambvap,        &    ! atmospheric vapor density [kg m-3]
                        gb,            &    ! leaf boundary layer heat conductance [m s-1]
                        gcc,           &    ! stomatal carbon conductance [m s-1]
-                       transpiretype       ! type of transpirer (1=hypostomatous, 2=amphistomatous,
+                       transpiretype, &    ! type of transpirer (1=hypostomatous, 2=amphistomatous,
                                            !    1.25=hypostomatous but with some transpiration through cuticle)
+                       cliq                ! wet leaf fraction (leaf water store, lwetleaf_can) [-]; 0 = dry leaf
 
    real        :: leafres, vapdeficit, le,rs
    real        :: lathv               ! latent heat of vaporization at this temp [J kg-1]
@@ -1500,7 +1591,10 @@ real function leafle(tleaf, ambvap, gb, gcc, transpiretype)
     !     ldew_can = .false.: no dew (original behaviour)
     !     ldew_can = .true. : dew forms on both leaf surfaces; condensation is a surface process, so only the
     !                         leaf boundary layer acts (no stomatal resistance, not limited by transpiretype).
-    !                         No leaf water store: the dew is not re-evaporated later.
+    !                         Without lwetleaf_can the dew is not re-evaporated later.
+    !     lwetleaf_can: the dew goes into the leaf water store (see leafwetflux). With a positive vapour deficit,
+    !                   the wet fraction cliq evaporates like the dew term (both sides, boundary layer only) and
+    !                   only the dry fraction (1-cliq) transpires (as Wl/cliq of the land surface scheme).
 
     if (le < 0.) then
        if (ldew_can) then
@@ -1509,11 +1603,36 @@ real function leafle(tleaf, ambvap, gb, gcc, transpiretype)
           leafle = 0.
        endif
     else
-       leafle = le
+       if (cliq > 0.) then
+          leafle = (1. - cliq) * le + cliq * 2. * lathv * vapdeficit * 1.075 * gb
+       else
+          leafle = le
+       endif
     endif
 
     return
 end function leafle
+
+real function leafwetflux(tleaf, ambvap, gb, cliq)
+! ======================================================================
+! Water exchange of the leaf water store (lwetleaf_can) [kg m-2 leaf s-1], consistent with leafle:
+!   > 0: evaporation from the wet fraction cliq (positive vapour deficit)
+!   < 0: dew on the whole leaf (negative vapour deficit, ldew_can), all of it into the store
+! ======================================================================
+   implicit none
+   real, intent(in) :: tleaf, ambvap, gb, cliq
+   real :: vapdeficit
+   vapdeficit = svdtk(tleaf) - ambvap                 ! [kg m-3]
+   if (vapdeficit < 0.) then
+      if (ldew_can) then
+         leafwetflux = 2. * vapdeficit * 1.075 * gb
+      else
+         leafwetflux = 0.
+      endif
+   else
+      leafwetflux = cliq * 2. * vapdeficit * 1.075 * gb
+   endif
+end function leafwetflux
 real function leafco2f(co2abs, ci, gb, gcc, transpiretype)
    ! ---- calculate the co2 flux including leaf boundary layer effects
 

@@ -34,7 +34,7 @@ implicit none
 PUBLIC :: initcanstat, canstat, exitcanstat
 save
 !NetCDF variables
-  integer,parameter :: ndiag = 12  !< leaf physiology diagnostics, see do_canstat
+  integer,parameter :: ndiag = 14  !< leaf physiology diagnostics (13-14: leaf water store), see do_canstat
   integer,parameter :: nvar = 31 + ndiag
   integer,parameter :: nvar2 = 3 !variables on cell interfaces
   character(80),dimension(nvar,4) :: ncname
@@ -318,6 +318,8 @@ contains
         call ncinfo(ncname( 41,:),'nci_leafsunmn','Sunlit leaves ci solver evaluations per leaf energy balance','-','tt')
         call ncinfo(ncname( 42,:),'ntl_leafshadmn','Shaded leaves leaf temperature iterations','-','tt')
         call ncinfo(ncname( 43,:),'ntl_leafsunmn','Sunlit leaves leaf temperature iterations','-','tt')
+        call ncinfo(ncname( 44,:),'wleafmn','Water on the leaves (leaf water store)','kg/m^2 leaf','tt')
+        call ncinfo(ncname( 45,:),'cliqmn','Wet leaf fraction (leaf water store)','-','tt')
         call ncinfo(ncname2( 1,:),'PAR_downmn','downwelling PAR within canopy','W/m2','mt')
         call ncinfo(ncname2( 2,:),'PAR_upmn','upwelling PAR within canopy','W/m2','mt')
         call ncinfo(ncname2( 3,:),'paih','Plant area index at half level','m^2/m^2','tt')
@@ -362,7 +364,7 @@ contains
                           sh_leafsun,sh_leafshad,le_leafsun,le_leafshad,An_leafsun,An_leafshad,rb_leafsun,rb_leafshad,&
                           LWin_leafsun,LWin_leafshad,LWout_leafsun,LWout_leafshad,PARd_can,PARu_can,&
                           cica_leafsun,cica_leafshad,gsw_leafsun,gsw_leafshad,lim_leafsun,lim_leafshad,&
-                          nci_leafsun,nci_leafshad,ntl_leafsun,ntl_leafshad
+                          nci_leafsun,nci_leafshad,ntl_leafsun,ntl_leafshad,wleaf,cliq_can
     implicit none
     real :: ind(2-ih:i1+ih,2-jh:j1+jh,ncanopy)   ! indicator field for limitation fractions
     integer :: n
@@ -447,6 +449,8 @@ contains
     call slabsum(diagav(:,10),1,ncanopy, nci_leafsun  ,2-ih,i1+ih,2-jh,j1+jh,1,ncanopy,2,i1,2,j1,1,ncanopy)
     call slabsum(diagav(:,11),1,ncanopy, ntl_leafshad ,2-ih,i1+ih,2-jh,j1+jh,1,ncanopy,2,i1,2,j1,1,ncanopy)
     call slabsum(diagav(:,12),1,ncanopy, ntl_leafsun  ,2-ih,i1+ih,2-jh,j1+jh,1,ncanopy,2,i1,2,j1,1,ncanopy)
+    call slabsum(diagav(:,13),1,ncanopy, wleaf        ,2-ih,i1+ih,2-jh,j1+jh,1,ncanopy,2,i1,2,j1,1,ncanopy)
+    call slabsum(diagav(:,14),1,ncanopy, cliq_can     ,2-ih,i1+ih,2-jh,j1+jh,1,ncanopy,2,i1,2,j1,1,ncanopy)
     do n = 1, ndiag
       diagmn(:,n) = diagmn(:,n) + diagav(:,n) / ijtot
     end do
@@ -559,15 +563,15 @@ contains
           ,'T_LSHAD   T_LSUN   GCC_LSHAD    GCC_LSUN    CI_LSHAD  CI_LSUN   SH_LSHAD     SH_LSUN   '&
           ,'   LE_LSHAD      LE_SUN     AN_LSHAD      AN_LSUN      RB_LSHAD   RB_LSUN'&
           ,' LWIN_LSHAD LWIN_LSUN LWOUT_LSHAD LWOUT_LSUN  absSW_LSHAD absSW_LSUN absSW_LAYER' &
-          ,'  VCMAX25 CICA_LSHAD CICA_LSUN GSW_LSHAD    GSW_LSUN     FRUB_LSHAD FRUB_LSUN FLIGHT_LSHAD FLIGHT_LSUN NCI_LSHAD NCI_LSUN NTL_LSHAD NTL_LSUN' &
+          ,'  VCMAX25 CICA_LSHAD CICA_LSUN GSW_LSHAD    GSW_LSUN     FRUB_LSHAD FRUB_LSUN FLIGHT_LSHAD FLIGHT_LSUN NCI_LSHAD NCI_LSUN NTL_LSHAD NTL_LSUN    WLEAF       CLIQ' &
           ,'#          (M)       (M)    (M^2/M^3)    (M^2/M^2)    (M^2/M^2)      (-)'&
           ,'        (W/M^3)      (W/M^3) (mg C / S / M^3)    (K/S)      (KG/(KG S)   (PPB/S)  '&
           ,'    (K)      (K)     (mg C /S)    (mg C /S)  (mg/M^3) (mg/M^3)    (W/M^2)      (W/M^2)   '&
           ,'   (W/M^2)      (W/M^2) (mg C /S /M^2)(mg C /S /M^2)   (S/M)        (S/M)    '&
           ,' (W/M^2)  (W/M^2)  (W/M^2)  (W/M^2)   (W/M^2)   (W/M^2)   (W/M^2)' &
-          ,' (UMOL/M2/S)  (-)     (-)    (MOL/M2/S)   (MOL/M2/S)      (-)       (-)        (-)          (-)        (-)       (-)       (-)       (-)'
+          ,' (UMOL/M2/S)  (-)     (-)    (MOL/M2/S)   (MOL/M2/S)      (-)       (-)        (-)          (-)        (-)       (-)       (-)       (-)   (KG/M^2LEAF)  (-)'
       do k=1,ncanopy
-        write(ifoutput,'(I4,2F10.2,10E13.4,2F9.3,2E13.4,2F9.3,8E13.4,7F9.3,F9.3,2F10.4,2E13.4,4F11.4,4F10.2)') &
+        write(ifoutput,'(I4,2F10.2,10E13.4,2F9.3,2E13.4,2F9.3,8E13.4,7F9.3,F9.3,2F10.4,2E13.4,4F11.4,4F10.2,E13.4,F9.4)') &
             k,zf(k),zh(k),padf(k),paif(k),paih(k),&
             cfSLmn(k),            &
             shcanmn(k),           &
