@@ -567,6 +567,7 @@ contains
     use modglobal, only : ifoutput
     implicit none
     character(*), intent(in) :: name
+    character(len(name)) :: linkname
     if (.not. (lcanopy .and. lcanopyeb)) return
     open  (ifoutput,file=name,form='unformatted',status='replace')
     write (ifoutput) t_leafsun, t_leafshad, t_leafsun_old, t_leafshad_old
@@ -575,6 +576,10 @@ contains
     write (ifoutput) gccan_old_set, cican_old_set, tleaf_old_set
     if (lwetleaf_can) write (ifoutput) wleaf, drip_can, wclip_can   ! only with the leaf water store
     close (ifoutput)
+    ! copy to the "latest" name, as for the other restart files (startfile = 'initdlatest...')
+    linkname = name
+    linkname(6:11) = "latest"
+    call system("cp "//name //" "//linkname)
   end subroutine writecanopyrestart
 
   subroutine readcanopyrestart
@@ -1618,19 +1623,23 @@ real function leafwetflux(tleaf, ambvap, gb, cliq)
 ! Water exchange of the leaf water store (lwetleaf_can) [kg m-2 leaf s-1], consistent with leafle:
 !   > 0: evaporation from the wet fraction cliq (positive vapour deficit)
 !   < 0: dew on the whole leaf (negative vapour deficit, ldew_can), all of it into the store
+! The flux is the latent heat flux of the store (computed with lhv(tleaf), as in leafle) divided by the
+! constant rlv, because canopyeb converts le into the qt tendency of the air with rlv. So the water gained
+! or lost by the store equals the water lost or gained by the air.
 ! ======================================================================
+   use modglobal, only : rlv
    implicit none
    real, intent(in) :: tleaf, ambvap, gb, cliq
    real :: vapdeficit
    vapdeficit = svdtk(tleaf) - ambvap                 ! [kg m-3]
    if (vapdeficit < 0.) then
       if (ldew_can) then
-         leafwetflux = 2. * vapdeficit * 1.075 * gb
+         leafwetflux = 2. * lhv(tleaf) * vapdeficit * 1.075 * gb / rlv
       else
          leafwetflux = 0.
       endif
    else
-      leafwetflux = cliq * 2. * vapdeficit * 1.075 * gb
+      leafwetflux = cliq * 2. * lhv(tleaf) * vapdeficit * 1.075 * gb / rlv
    endif
 end function leafwetflux
 real function leafco2f(co2abs, ci, gb, gcc, transpiretype)

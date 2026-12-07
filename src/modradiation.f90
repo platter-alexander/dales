@@ -210,7 +210,8 @@ contains
 
     ! warm start: initradiation runs before the restart files are read, so tnext was set
     ! with btime = 0 and would never be reached; shift it to after the restart time
-    if (tnext <= btime) tnext = tnext + btime
+    ! (only for itimerad > 0: with itimerad = 0 radiation runs every step and tnext is not used)
+    if (itimerad > 0 .and. tnext <= btime) tnext = tnext + btime
 
     if(timee<tnext .and. rk3step==3) then
       dt_lim = min(dt_lim,tnext-timee)
