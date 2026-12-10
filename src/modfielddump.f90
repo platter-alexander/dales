@@ -46,6 +46,7 @@ save
   logical :: lfielddump= .false. !< switch to enable the fielddump (on/off)
   logical :: ldiracc   = .false. !< switch for doing direct access writing (on/off)
   logical :: lbinary   = .false. !< switch for doing direct access writing (on/off)
+  logical :: lekh      = .false. !< also write ekh and e120 (netcdf only): local subgrid fluxes, e.g. at virtual towers
 
 contains
 !> Initializing fielddump. Read out the namelist, initializing the variables
@@ -59,7 +60,7 @@ contains
 
 
     namelist/NAMFIELDDUMP/ &
-    dtav,lfielddump,ldiracc,lbinary,klow,khigh,ncoarse, tmin, tmax
+    dtav,lfielddump,ldiracc,lbinary,klow,khigh,ncoarse, tmin, tmax, lekh
 
     dtav=dtav_glob
     klow=1
@@ -86,6 +87,7 @@ contains
     call MPI_BCAST(lfielddump  ,1,MPI_LOGICAL,0,comm3d,ierr)
     call MPI_BCAST(ldiracc     ,1,MPI_LOGICAL,0,comm3d,ierr)
     call MPI_BCAST(lbinary     ,1,MPI_LOGICAL,0,comm3d,ierr)
+    call MPI_BCAST(lekh        ,1,MPI_LOGICAL,0,comm3d,ierr)
     if (ncoarse==-1) then
       ncoarse = 1
     end if
@@ -102,6 +104,7 @@ contains
     end if
 
     nvar = nvar + nsv
+    if (lekh) nvar = nvar + 2
     if (lnetcdf) then
       write(fname,'(A,i3.3,A,i3.3,A)') 'fielddump.', myidx, '.', myidy, '.xxx.nc'
       fname(19:21) = cexpnr
@@ -119,6 +122,10 @@ contains
         write (csvname(1:3),'(i3.3)') n
         call ncinfo(ncname(7+n,:),'sv'//csvname,'Scalar '//csvname//' specific concentration','(kg/kg)','tttt')
       end do
+      if (lekh) then
+        call ncinfo(ncname(8+nsv,:),'ekh','Subgrid eddy diffusivity for scalars','m2/s','tttt')
+        call ncinfo(ncname(9+nsv,:),'e120','Square root of subgrid TKE','m/s','tttt')
+      end if
       call open_nc(fname,  ncid,nrec,n1=ceiling(1.0*imax/ncoarse),n2=ceiling(1.0*jmax/ncoarse),n3=khigh-klow+1)
       if (nrec==0) then
         call define_nc( ncid, 1, tncname)
@@ -131,7 +138,8 @@ contains
 
 !> Do fielddump. Collect data to truncated (2 byte) integers, and write them to file
   subroutine fielddump
-    use modfields, only : u0,v0,w0,thl0,qt0,ql0,sv0,thv0h,thvh
+    use modfields, only : u0,v0,w0,thl0,qt0,ql0,sv0,thv0h,thvh,e120
+    use modsubgriddata, only : ekh
     use modsurfdata,only : thls,qts,thvs
     use modglobal, only : imax,i1,ih,jmax,j1,jh,k1,rk3step,&
                           timee,dt_lim,cexpnr,ifoutput,rtimee
@@ -297,7 +305,11 @@ contains
       close (ifoutput)
     endif
 
-    if (lnetcdf) vars(:,:,:,8:nvar) = sv0(2:i1:ncoarse,2:j1:ncoarse,klow:khigh,:)
+    if (lnetcdf) vars(:,:,:,8:7+nsv) = sv0(2:i1:ncoarse,2:j1:ncoarse,klow:khigh,:)
+    if (lnetcdf .and. lekh) then
+      vars(:,:,:,8+nsv) = ekh (2:i1:ncoarse,2:j1:ncoarse,klow:khigh)
+      vars(:,:,:,9+nsv) = e120(2:i1:ncoarse,2:j1:ncoarse,klow:khigh)
+    end if
 
     if(lnetcdf) then
       call writestat_nc(ncid,1,tncname,(/rtimee/),nrec,.true.)
